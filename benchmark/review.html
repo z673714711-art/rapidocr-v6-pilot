@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCR Benchmark V2 人工审核</title>
+<style>
+:root{color-scheme:light;font:15px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;color:#172330;background:#f2f5f7}
+*{box-sizing:border-box}
+body{margin:0}
+header{background:#112a3a;color:#fff;padding:22px clamp(18px,3vw,42px)}
+header h1{margin:0 0 6px;font-size:clamp(1.35rem,3vw,2rem)}
+header p{margin:0;color:#c6d9e1}
+main{margin:auto;max-width:1600px;padding:18px}
+nav,section,aside{background:#fff;border:1px solid #d7e0e4;border-radius:10px;padding:14px}
+nav,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.layout{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(340px,1fr);gap:14px;margin:14px 0;align-items:start}
+h2,h3,p{margin:0 0 8px} h2{font-size:1.15rem} h3{font-size:1rem}
+label{font-weight:600} .stack label{display:block}
+button,select,input,textarea{font:inherit;color:inherit}
+button,select,input[type=text],input[type=number],textarea{border:1px solid #a9bec7;border-radius:6px;background:#fff;padding:6px 9px}
+button{cursor:pointer} button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid #067479;outline-offset:2px}
+.primary{background:#076866;color:#fff;border-color:#076866;font-weight:700}
+#notice,#feedback{margin:8px 0;font-weight:600}
+.error{color:#a12323} .hint{color:#48616e} .ok{color:#01643e}
+#photoViewport{background:#e4ebef;height:clamp(360px,67vh,840px);overflow:auto;border-radius:6px}
+#photo{position:relative;width:100%;margin:auto;line-height:0}
+#photo img{width:100%;height:100%;display:block;object-fit:fill;image-orientation:from-image}
+#boxes{position:absolute;inset:0;width:100%;height:100%}
+#boxes :is(rect,polygon){stroke:#e84a0c;fill:#ff6f0018;stroke-width:2;vector-effect:non-scaling-stroke;cursor:pointer}
+#boxes .selected{stroke:#0756c2;fill:#0a69f52c;stroke-width:3}
+#cropViewport{max-height:300px;overflow:auto;background:#f2f5f7;margin:7px 0 10px}
+#crop{max-width:100%;display:block;margin:auto}
+#crop.zoom{width:auto;max-width:none}
+#reference{width:100%;min-height:92px;resize:vertical}
+#note{width:100%;min-height:66px;resize:vertical}
+form{border-top:1px solid #d7e0e4;padding-top:10px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:9px 0}
+.grid input,.grid select{width:100%}
+.confirm-text{margin:5px 0 8px}
+pre{font:inherit;white-space:pre-wrap;word-break:break-word;margin:4px 0;padding:6px;background:#f2f5f7}
+#sheet{margin-top:10px}.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:12px}
+.tile{min-width:0;text-align:left}.tile img{display:block;width:100%;height:110px;object-fit:contain;background:#f2f5f7}
+[hidden]{display:none!important}
+@media(max-width:800px){.layout{grid-template-columns:minmax(0,1fr)}#photoViewport{height:54vh}}
+</style>
+<header>
+  <h1>OCR Benchmark V2 人工审核</h1>
+  <p id="progress" role="status">正在读取本机数据…</p>
+</header>
+<main>
+  <nav aria-label="候选导航">
+    <button id="prev" type="button">上一项</button>
+    <label for="pick">区域</label><select id="pick"></select>
+    <button id="next" type="button">下一项</button>
+    <label for="filter">仅显示</label><select id="filter"><option value="">全部</option><option value="priority">重点复核</option><option value="pending">待审核</option><option value="needs_revision">需要修订</option><option value="ambiguous">无法判断</option><option value="not_a_valid_sample">无效样本</option><option value="confirmed">范围确认</option></select>
+    <button id="sheetToggle" type="button" aria-expanded="false">查看 25 项接触表</button>
+  </nav>
+  <div id="notice" role="alert"></div>
+  <section id="sheet" hidden><h2>25 项接触表</h2><div class="tiles" id="tiles"></div></section>
+  <div class="layout" id="workspace">
+    <section aria-labelledby="photoHeading">
+      <h2 id="photoHeading">原图及区域框</h2>
+      <div class="row">
+        <button id="zoomOut" type="button">缩小</button><button id="zoomIn" type="button">放大</button>
+        <button id="fit" type="button">适应宽度</button><button id="focusBox" type="button">定位当前区域</button>
+      </div>
+      <p class="hint" id="coordinates"></p>
+      <div id="photoViewport"><div id="photo"><img id="original" alt="原始试卷"><svg id="boxes" aria-label="原图区域框"></svg></div></div>
+    </section>
+    <aside aria-labelledby="itemHeading">
+      <h2 id="itemHeading"></h2>
+      <p class="hint" id="revision"></p>
+      <p id="warnings"></p>
+      <p class="hint" id="overlaps"></p>
+      <button id="zoomCrop" type="button" aria-pressed="false">按原像素查看裁图</button>
+      <div id="cropViewport"><img id="crop" alt="当前裁图"></div>
+      <details id="oldCropDetail" hidden><summary>查看旧裁图</summary>
+        <div id="oldCropViewport"><img id="oldCrop" alt="上一版本裁图" loading="lazy" style="max-width:100%"></div>
+      </details>
+      <details><summary id="historyTitle">两版 OCR 原文及历史参考</summary>
+        <h3>历史参考</h3><pre id="oldReference"></pre>
+        <h3>PP-OCRv5 Mobile</h3><pre id="v5"></pre><h3>PP-OCRv6 Small</h3><pre id="v6"></pre>
+      </details>
+      <form id="decision">
+        <div class="stack"><label for="reference">印刷参考文字</label><span class="hint" id="referenceStatus"></span><textarea id="reference"></textarea></div>
+        <label class="confirm-text"><input id="confirmText" type="checkbox"> 我已核对印刷参考文字</label>
+        <div class="grid stack">
+          <div><label for="status">范围判定</label><select id="status" required><option value="">请选择</option><option value="confirmed">范围确认</option><option value="needs_revision">需要修订</option><option value="ambiguous">无法判断</option><option value="not_a_valid_sample">无效样本</option></select></div>
+          <div><label for="reviewer">审核签名</label><input id="reviewer" type="text" maxlength="80" required></div>
+          <div><label for="kind">候选类别</label><select id="kind"><option value="question">题干</option><option value="formula">公式</option><option value="table_cell">表格单元格</option></select></div>
+          <div><label for="parent">题目归属</label><input id="parent" type="text" maxlength="100"></div>
+          <div><label for="order">阅读顺序</label><input id="order" type="text" maxlength="100"></div>
+          <div><label for="layer">纸面内容</label><select id="layer"><option value="unchecked">待核对</option><option value="printed_only">仅印刷</option><option value="handwriting">含学生笔迹</option><option value="teacher_marks">含批改</option><option value="both">含学生笔迹和批改</option><option value="uncertain">无法判断</option></select></div>
+          <div><label for="clipped">是否截断</label><select id="clipped"><option value="unchecked">待核对</option><option value="clear">完整</option><option value="present">有截断</option><option value="uncertain">无法判断</option></select></div>
+          <div><label for="overlap">是否串题或重复</label><select id="overlap"><option value="unchecked">待核对</option><option value="clear">未发现</option><option value="present">有串题或重复</option><option value="uncertain">无法判断</option></select></div>
+        </div>
+        <div class="grid stack" id="table" hidden>
+          <div><label for="tableParent">父表 ID</label><input id="tableParent" maxlength="100" type="text"></div>
+          <div><label for="tableRow">行</label><input id="tableRow" min="1" max="1000" type="number"></div>
+          <div><label for="tableColumn">列</label><input id="tableColumn" min="1" max="1000" type="number"></div>
+          <div><label for="rowspan">跨行数</label><input id="rowspan" min="1" max="1000" type="number"></div>
+          <div><label for="colspan">跨列数</label><input id="colspan" min="1" max="1000" type="number"></div>
+        </div>
+        <div class="stack"><label for="note">审核备注</label><textarea id="note" maxlength="3000" placeholder="需要修订、无法判断或无效样本时，请写明原因。"></textarea></div>
+        <div class="row"><button class="primary" id="save" type="submit">保存本项审核</button><span id="feedback" role="status"></span></div>
+      </form>
+    </aside>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const actionNames = {revised:"已重裁",retained:"保留旧裁图",excluded:"拟排除，仅作复核证据"};
+const tagNames = {printed_text:"印刷题干",formula:"数学公式",table:"表格",figure:"图形",handwriting:"可能残留笔迹"};
+const labels = {question:"题干", formula:"公式", table_cell:"表格单元格", pending:"待审核",
+  confirmed:"范围确认", needs_revision:"需要修订", ambiguous:"无法判断", not_a_valid_sample:"无效样本"};
+let data, current, displayed = [], zoom = 1, dirty = false, busy = false, lastReviewer = "";
+
+function notice(message, isError = false) {
+  $("notice").textContent = message;
+  $("notice").className = isError ? "error" : "";
+}
+function feedback(message, isError = false) {
+  $("feedback").textContent = message;
+  $("feedback").className = isError ? "error" : "ok";
+}
+function showProgress() {
+  const p = data.progress;
+  $("progress").textContent = data.dataset_id + " · " + data.regions.length + " 项 · 待审核 " + p.pending +
+    " · 范围确认 " + p.confirmed + " · 需修订 " + p.needs_revision + " · 无法判断 " + p.ambiguous +
+    " · 无效 " + p.not_a_valid_sample + " · 可计分 " + p.eligible;
+}
+function renderNavigation() {
+  const filter = $("filter").value;
+  displayed = data.regions.filter(region =>
+    !filter || (filter === "priority" ? region.precheck.priority :
+      (data.decisions[region.region_id]?.status || "pending") === filter));
+  $("pick").replaceChildren(...displayed.map(region => {
+    const status = data.decisions[region.region_id]?.status || "pending";
+    return new Option(region.region_id + " · " + labels[region.kind] + " · " + labels[status], region.region_id);
+  }));
+  const i = displayed.indexOf(current);
+  $("pick").selectedIndex = i;
+  $("prev").disabled = busy || i <= 0;
+  $("next").disabled = busy || i < 0 || i >= displayed.length - 1;
+  $("pick").disabled = busy || displayed.length === 0;
+}
+function setZoom(value) {
+  zoom = Math.min(4, Math.max(0.65, value));
+  $("photo").style.width = String(zoom * 100) + "%";
+}
+function focusBox() {
+  if (!current) return;
+  const [x0,y0,x1,y1] = current.bbox;
+  const [w,h] = current.coordinate_size;
+  const box = $("photo"), viewport = $("photoViewport");
+  viewport.scrollTo((x0+x1)/2/w*box.clientWidth-viewport.clientWidth/2,
+                    (y0+y1)/2/h*box.clientHeight-viewport.clientHeight/2);
+}
+function renderImage(region) {
+  const [w,h] = region.coordinate_size;
+  $("photo").style.aspectRatio = w + " / " + h;
+  $("original").src = "/page/" + encodeURIComponent(region.page_id);
+  $("boxes").setAttribute("viewBox", "0 0 " + w + " " + h);
+  $("boxes").replaceChildren(...data.regions.filter(item => item.page_id === region.page_id).map(item => {
+    const group = document.createElementNS("http://www.w3.org/2000/svg","g");
+    if (item.polygons?.length) {
+      for (const shape of item.polygons) {
+        const polygon = document.createElementNS("http://www.w3.org/2000/svg","polygon");
+        polygon.setAttribute("points", shape.map(point => point.join(",")).join(" "));
+        group.appendChild(polygon);
+      }
+    } else {
+      const rect = document.createElementNS("http://www.w3.org/2000/svg","rect");
+      const [x0,y0,x1,y1] = item.bbox;
+      Object.entries({x:x0,y:y0,width:x1-x0,height:y1-y0}).forEach(([key,value]) => rect.setAttribute(key,value));
+      group.appendChild(rect);
+    }
+    const title = document.createElementNS("http://www.w3.org/2000/svg","title");
+    title.textContent = item.region_id;
+    group.appendChild(title);
+    if (item === region) Array.from(group.children).forEach(child => child.classList.add("selected"));
+    group.addEventListener("click", () => {
+      if (navigate(item) && $("filter").value && !displayed.includes(item)) {
+        $("filter").value = ""; renderNavigation();
+      }
+    });
+    return group;
+  }));
+  $("crop").src = "/crop/" + encodeURIComponent(region.region_id);
+  $("oldCropDetail").hidden = data.dataset_id === "pilot-v1";
+  $("oldCrop").src = "/old-crop/" + encodeURIComponent(region.region_id);
+  $("crop").classList.remove("zoom");
+  $("zoomCrop").setAttribute("aria-pressed", "false");
+}
+function render(region) {
+  current = region;
+  const saved = data.decisions[region.region_id] || {};
+  const hint = region.precheck;
+  $("itemHeading").textContent = region.region_id + " · " + labels[region.kind];
+  $("revision").textContent = [actionNames[region.revision_action], ...region.content_tags.map(tag => tagNames[tag])]
+    .filter(Boolean).join(" · ");
+  $("status").querySelector('option[value="confirmed"]').disabled = region.revision_action === "excluded";
+  $("coordinates").textContent = "第 " + region.page_id + " 页 · 原图 " + region.original_size.join(" × ") +
+    " · 裁图坐标系 " + region.coordinate_size.join(" × ") + " · [" + region.bbox.join(", ") + "]";
+  $("warnings").textContent = hint.instruction || region.history_scope_note || "核对边界、印刷内容及题目归属。";
+  $("overlaps").textContent = hint.intersections?.length ?
+    "坐标相交，待判断是否影响本项：" + hint.intersections.join("、") : "";
+  $("referenceStatus").textContent = region.historically_signed ?
+    "人工参考已预填。请确认它与当前裁图一致。" : "本版参考待人工签核。请对照新裁图核对。";
+  $("historyTitle").textContent = data.dataset_id === "pilot-v2" ?
+    "pilot-v1 历史参考和两版 OCR 原文" : "两版 OCR 原文及历史参考";
+  $("oldReference").textContent = (region.old_signed ? "旧版文字曾人工签核\n" : "旧版文字草案\n") +
+    (region.old_reference || "");
+  $("v5").textContent = region.v5 || "";
+  $("v6").textContent = region.v6 || "";
+  $("reference").value = saved.reference_text ?? region.reference ?? "";
+  $("confirmText").checked = saved.text_confirmed ?? false;
+  $("status").value = saved.status || "";
+  $("reviewer").value = saved.reviewer || lastReviewer;
+  $("kind").value = saved.proposed_kind || region.kind;
+  $("parent").value = saved.question_parent || "";
+  $("order").value = saved.reading_order || "";
+  $("layer").value = saved.layer || "unchecked";
+  $("overlap").value = saved.overlap || "unchecked";
+  $("clipped").value = saved.clipped || "unchecked";
+  $("note").value = saved.note || "";
+  const table = saved.table || hint.table || {};
+  for (const [field,key] of [["tableParent","parent"],["tableRow","row"],["tableColumn","column"],["rowspan","rowspan"],["colspan","colspan"]]) {
+    $(field).value = table[key] ?? "";
+  }
+  $("table").hidden = $("kind").value !== "table_cell";
+  renderImage(region);
+  renderNavigation();
+  dirty = false;
+  feedback(saved.reviewed_at ? "上次已保存于 " + new Date(saved.reviewed_at).toLocaleString() : "");
+  requestAnimationFrame(focusBox);
+}
+function navigate(region) {
+  if (!region || busy || (dirty && !window.confirm("本项还有未保存的修改。确定离开？"))) return false;
+  render(region);
+  return true;
+}
+async function api(path, form) {
+  const response = await fetch(path, form ? {method:"POST", headers:{"Content-Type":"application/json",
+    "X-Review-Token":data.token}, body:JSON.stringify(form)} : {});
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || "请求未完成。");
+  return result;
+}
+function numeric(id) { return $(id).value === "" ? null : Number($(id).value); }
+
+$("original").addEventListener("load", focusBox);
+$("zoomIn").addEventListener("click", () => {setZoom(zoom * 1.35); focusBox();});
+$("zoomOut").addEventListener("click", () => {setZoom(zoom / 1.35); focusBox();});
+$("fit").addEventListener("click", () => {setZoom(1); focusBox();});
+$("focusBox").addEventListener("click", focusBox);
+$("zoomCrop").addEventListener("click", () => {
+  const on = $("crop").classList.toggle("zoom");
+  $("zoomCrop").setAttribute("aria-pressed", String(on));
+});
+$("pick").addEventListener("change", () => {
+  if (!navigate(displayed.find(region => region.region_id === $("pick").value))) renderNavigation();
+});
+$("filter").addEventListener("change", () => {
+  renderNavigation();
+  if (displayed.length && !displayed.includes(current)) navigate(displayed[0]);
+  notice(displayed.length ? "" : "当前筛选没有匹配项目。");
+});
+$("prev").addEventListener("click", () => navigate(displayed[displayed.indexOf(current)-1]));
+$("next").addEventListener("click", () => navigate(displayed[displayed.indexOf(current)+1]));
+$("kind").addEventListener("change", () => {$("table").hidden = $("kind").value !== "table_cell";});
+$("reference").addEventListener("input", () => {$("confirmText").checked = false;});
+$("decision").addEventListener("input", () => {dirty = true; feedback("有未保存的修改。");});
+window.addEventListener("beforeunload", event => {if (dirty) event.preventDefault();});
+$("sheetToggle").addEventListener("click", () => {
+  $("sheet").hidden = !$("sheet").hidden;
+  $("sheetToggle").setAttribute("aria-expanded", String(!$("sheet").hidden));
+  if ($("sheet").hidden || $("tiles").childElementCount) return;
+  for (const region of data.regions) {
+    const tile = document.createElement("button");
+    tile.type = "button"; tile.className = "tile";
+    const img = document.createElement("img");
+    img.src = "/crop/" + encodeURIComponent(region.region_id); img.alt = ""; img.loading = "lazy";
+    tile.append(img, region.region_id + " · 第 " + region.page_id + " 页 · " + labels[region.kind]);
+    tile.addEventListener("click", () => {
+      if (!navigate(region)) return;
+      $("filter").value = ""; renderNavigation();
+      $("sheet").hidden = true; $("sheetToggle").setAttribute("aria-expanded", "false");
+      $("workspace").scrollIntoView();
+    });
+    $("tiles").appendChild(tile);
+  }
+});
+$("decision").addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!current || busy) return;
+  busy = true; $("save").disabled = true; renderNavigation();
+  const region = current;
+  const form = {
+    region_id:region.region_id, revision:data.decisions[region.region_id]?.revision || 0,
+    status:$("status").value, reviewer:$("reviewer").value, reference_text:$("reference").value,
+    text_confirmed:$("confirmText").checked, proposed_kind:$("kind").value, question_parent:$("parent").value,
+    reading_order:$("order").value, layer:$("layer").value, clipped:$("clipped").value,
+    overlap:$("overlap").value, note:$("note").value,
+    table:{parent:$("tableParent").value,row:numeric("tableRow"),column:numeric("tableColumn"),
+           rowspan:numeric("rowspan"),colspan:numeric("colspan")}
+  };
+  const fields = Array.from($("decision").elements);
+  fields.forEach(field => {field.disabled = true;});
+  feedback("正在保存…");
+  try {
+    const result = await api("/api/review", form);
+    data.decisions[region.region_id] = result.decision;
+    lastReviewer = result.decision.reviewer;
+    data.progress = result.progress;
+    dirty = false; showProgress(); feedback("已保存本项审核。");
+    if ($("filter").value && $("filter").value !== "priority") $("filter").value = "";
+  } catch (error) {
+    feedback("保存失败：" + error.message, true);
+  } finally {
+    fields.forEach(field => {field.disabled = false;});
+    busy = false; renderNavigation();
+  }
+});
+api("/api/bootstrap").then(result => {
+  data = result; showProgress();
+  render(data.regions.find(region => region.precheck.priority && !data.decisions[region.region_id]) || data.regions[0]);
+}).catch(error => notice("加载失败：" + error.message, true));
+</script>
+</html>
