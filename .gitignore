@@ -1,0 +1,15 @@
+/benchmark-data/
+/images/
+/outputs/
+/reports/
+/rapidocr_v6_pilot/
+/work/
+/.cache/
+/.venv*/
+__pycache__/
+*.pyc
+*.zip
+*.gguf
+*.onnx
+*.pdiparams
+*.safetensors
