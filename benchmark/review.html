@@ -27,8 +27,8 @@ button{cursor:pointer} button:disabled{opacity:.5;cursor:default}
 #photo{position:relative;width:100%;margin:auto;line-height:0}
 #photo img{width:100%;height:100%;display:block;object-fit:fill;image-orientation:from-image}
 #boxes{position:absolute;inset:0;width:100%;height:100%}
-#boxes rect{stroke:#e84a0c;fill:#ff6f0018;stroke-width:2;vector-effect:non-scaling-stroke;cursor:pointer}
-#boxes rect.selected{stroke:#0756c2;fill:#0a69f52c;stroke-width:3}
+#boxes :is(rect,polygon){stroke:#e84a0c;fill:#ff6f0018;stroke-width:2;vector-effect:non-scaling-stroke;cursor:pointer}
+#boxes .selected{stroke:#0756c2;fill:#0a69f52c;stroke-width:3}
 #cropViewport{max-height:300px;overflow:auto;background:#f2f5f7;margin:7px 0 10px}
 #crop{max-width:100%;display:block;margin:auto}
 #crop.zoom{width:auto;max-width:none}
@@ -70,11 +70,16 @@ pre{font:inherit;white-space:pre-wrap;word-break:break-word;margin:4px 0;padding
     </section>
     <aside aria-labelledby="itemHeading">
       <h2 id="itemHeading"></h2>
+      <p class="hint" id="revision"></p>
       <p id="warnings"></p>
       <p class="hint" id="overlaps"></p>
       <button id="zoomCrop" type="button" aria-pressed="false">按原像素查看裁图</button>
-      <div id="cropViewport"><img id="crop" alt="当前冻结裁图"></div>
-      <details><summary>两版 OCR 原文</summary>
+      <div id="cropViewport"><img id="crop" alt="当前裁图"></div>
+      <details id="oldCropDetail" hidden><summary>查看旧裁图</summary>
+        <div id="oldCropViewport"><img id="oldCrop" alt="上一版本裁图" loading="lazy" style="max-width:100%"></div>
+      </details>
+      <details><summary id="historyTitle">两版 OCR 原文及历史参考</summary>
+        <h3>历史参考</h3><pre id="oldReference"></pre>
         <h3>PP-OCRv5 Mobile</h3><pre id="v5"></pre><h3>PP-OCRv6 Small</h3><pre id="v6"></pre>
       </details>
       <form id="decision">
@@ -106,6 +111,8 @@ pre{font:inherit;white-space:pre-wrap;word-break:break-word;margin:4px 0;padding
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
+const actionNames = {revised:"已重裁",retained:"保留旧裁图",excluded:"拟排除，仅作复核证据"};
+const tagNames = {printed_text:"印刷题干",formula:"数学公式",table:"表格",figure:"图形",handwriting:"可能残留笔迹"};
 const labels = {question:"题干", formula:"公式", table_cell:"表格单元格", pending:"待审核",
   confirmed:"范围确认", needs_revision:"需要修订", ambiguous:"无法判断", not_a_valid_sample:"无效样本"};
 let data, current, displayed = [], zoom = 1, dirty = false, busy = false, lastReviewer = "";
@@ -157,21 +164,33 @@ function renderImage(region) {
   $("original").src = "/page/" + encodeURIComponent(region.page_id);
   $("boxes").setAttribute("viewBox", "0 0 " + w + " " + h);
   $("boxes").replaceChildren(...data.regions.filter(item => item.page_id === region.page_id).map(item => {
-    const rect = document.createElementNS("http://www.w3.org/2000/svg","rect");
-    const [x0,y0,x1,y1] = item.bbox;
-    Object.entries({x:x0,y:y0,width:x1-x0,height:y1-y0}).forEach(([key,value]) => rect.setAttribute(key,value));
+    const group = document.createElementNS("http://www.w3.org/2000/svg","g");
+    if (item.polygons?.length) {
+      for (const shape of item.polygons) {
+        const polygon = document.createElementNS("http://www.w3.org/2000/svg","polygon");
+        polygon.setAttribute("points", shape.map(point => point.join(",")).join(" "));
+        group.appendChild(polygon);
+      }
+    } else {
+      const rect = document.createElementNS("http://www.w3.org/2000/svg","rect");
+      const [x0,y0,x1,y1] = item.bbox;
+      Object.entries({x:x0,y:y0,width:x1-x0,height:y1-y0}).forEach(([key,value]) => rect.setAttribute(key,value));
+      group.appendChild(rect);
+    }
     const title = document.createElementNS("http://www.w3.org/2000/svg","title");
     title.textContent = item.region_id;
-    rect.appendChild(title);
-    if (item === region) rect.classList.add("selected");
-    rect.addEventListener("click", () => {
+    group.appendChild(title);
+    if (item === region) Array.from(group.children).forEach(child => child.classList.add("selected"));
+    group.addEventListener("click", () => {
       if (navigate(item) && $("filter").value && !displayed.includes(item)) {
         $("filter").value = ""; renderNavigation();
       }
     });
-    return rect;
+    return group;
   }));
   $("crop").src = "/crop/" + encodeURIComponent(region.region_id);
+  $("oldCropDetail").hidden = data.dataset_id === "pilot-v1";
+  $("oldCrop").src = "/old-crop/" + encodeURIComponent(region.region_id);
   $("crop").classList.remove("zoom");
   $("zoomCrop").setAttribute("aria-pressed", "false");
 }
@@ -180,13 +199,20 @@ function render(region) {
   const saved = data.decisions[region.region_id] || {};
   const hint = region.precheck;
   $("itemHeading").textContent = region.region_id + " · " + labels[region.kind];
+  $("revision").textContent = [actionNames[region.revision_action], ...region.content_tags.map(tag => tagNames[tag])]
+    .filter(Boolean).join(" · ");
+  $("status").querySelector('option[value="confirmed"]').disabled = region.revision_action === "excluded";
   $("coordinates").textContent = "第 " + region.page_id + " 页 · 原图 " + region.original_size.join(" × ") +
     " · 裁图坐标系 " + region.coordinate_size.join(" × ") + " · [" + region.bbox.join(", ") + "]";
   $("warnings").textContent = hint.instruction || region.history_scope_note || "核对边界、印刷内容及题目归属。";
   $("overlaps").textContent = hint.intersections?.length ?
     "坐标相交，待判断是否影响本项：" + hint.intersections.join("、") : "";
   $("referenceStatus").textContent = region.historically_signed ?
-    "历史人工参考已预填。请确认它与当前裁图一致。" : "参考草案。请逐字核对后勾选确认。";
+    "人工参考已预填。请确认它与当前裁图一致。" : "本版参考待人工签核。请对照新裁图核对。";
+  $("historyTitle").textContent = data.dataset_id === "pilot-v2" ?
+    "pilot-v1 历史参考和两版 OCR 原文" : "两版 OCR 原文及历史参考";
+  $("oldReference").textContent = (region.old_signed ? "旧版文字曾人工签核\n" : "旧版文字草案\n") +
+    (region.old_reference || "");
   $("v5").textContent = region.v5 || "";
   $("v6").textContent = region.v6 || "";
   $("reference").value = saved.reference_text ?? region.reference ?? "";

@@ -114,6 +114,8 @@ class ReviewState:
         if type(accepted_text) is not bool or (accepted_text and not reference.strip()):
             raise ValidationError("确认参考文字前，请填写核对后的印刷文字。")
         region = self.regions[region_id]
+        if status == "confirmed" and region.get("revision_action") == "excluded":
+            raise ValidationError("该项拟排除，需重新建版后才能计分。请选择排除、需要修订或无法判断。")
         layer = form.get("layer", "unchecked")
         overlap = form.get("overlap", "unchecked")
         clipped = form.get("clipped", "unchecked")
@@ -155,6 +157,7 @@ class ReviewState:
              "text_status": "confirmed"}
             for region_id, entry in self.records.items()
             if entry["status"] == "confirmed" and entry["text_confirmed"]
+            and self.regions[region_id].get("revision_action") != "excluded"
             and entry["reference_text"].strip() and signed(entry, "review_source")
         ]
 
@@ -184,25 +187,34 @@ def safe_path(root, path):
     return path
 
 
-def load_dataset(root):
-    folder = root / "benchmark-data/datasets/pilot-v1"
-    review_dir = root / "benchmark-data/reviews/pilot-v1"
+def load_dataset(root, dataset_id="pilot-v1"):
+    if dataset_id not in {"pilot-v1", "pilot-v2"}:
+        raise ValidationError("未知审核版本。")
+    datasets = root / "benchmark-data/datasets"
+    folder = datasets / dataset_id
+    review_dir = root / "benchmark-data/reviews" / dataset_id
     catalog = read_json(folder / "regions.json")
     gold = read_json(folder / "gold.json")
+    source_catalog = catalog if dataset_id == "pilot-v1" else read_json(datasets / "pilot-v1/regions.json")
+    source_gold = gold if dataset_id == "pilot-v1" else read_json(datasets / "pilot-v1/gold.json")
     results = read_json(root / "outputs/rapidocr-v6-pilot/per-region-results.json")
-    if catalog["dataset_id"] != "pilot-v1" or gold["dataset_id"] != catalog["dataset_id"]:
+    if catalog["dataset_id"] != dataset_id or gold["dataset_id"] != dataset_id:
         raise ValidationError("数据集与审核起点不匹配。")
     regions = index(catalog["regions"], "region_id")
     references = index(gold["annotations"], "region_id")
+    originals = index(source_catalog["regions"], "region_id")
+    historical_references = index(source_gold["annotations"], "region_id")
     historical = index(results["records"], "id")
-    if len(regions) != 25 or set(regions) != set(references) or set(regions) != set(historical):
+    if len(regions) != 25 or any(set(data) != set(regions) for data in
+                                 (references, originals, historical_references, historical)):
         raise ValidationError("冻结清单、参考与原识别结果的 25 个候选不一致。")
-    notes_path = review_dir / "precheck.json"
+    notes_path = root / "benchmark-data/reviews/pilot-v1/precheck.json"
     notes = read_json(notes_path).get("regions", {}) if notes_path.exists() else {}
-    pages, crops, public_records = {}, {}, []
+    pages, crops, old_crops, public_records = {}, {}, {}, []
 
     for key, region in regions.items():
         ref, history = references[key], historical[key]
+        original_record, old_ref = originals[key], historical_references[key]
         crop_hash = region["input_sha256"]
         page = region["page_id"]
         x0, y0, x1, y1 = region["bbox"]
@@ -211,10 +223,14 @@ def load_dataset(root):
         if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height and width * original_height == height * original_width):
             raise ValidationError(f"裁剪坐标或原图比例不一致：{key}")
         crop = safe_path(root, region["input_path"])
-        if (checksum(crop) != crop_hash or ref["input_sha256"] != crop_hash or history["crop_sha256"] != crop_hash
-                or history["bbox"] != region["bbox"] or ref["kind"] != region["kind"]
-                or ref["reference_text"] != history["reference"]):
-            raise ValidationError(f"原裁图、参考或历史记录不一致：{key}")
+        old_crop = safe_path(root, original_record["input_path"])
+        if (checksum(crop) != crop_hash or ref["input_sha256"] != crop_hash or ref["kind"] != region["kind"]
+                or checksum(old_crop) != original_record["input_sha256"]
+                or history["crop_sha256"] != original_record["input_sha256"]
+                or history["bbox"] != original_record["bbox"] or old_ref["reference_text"] != history["reference"]):
+            raise ValidationError(f"裁图、参考或历史记录不一致：{key}")
+        if page != original_record["page_id"] or region["original_image_sha256"] != original_record["original_image_sha256"]:
+            raise ValidationError(f"新旧候选与原图关联不一致：{key}")
         original = safe_path(root, region["original_image_path"])
         original_evidence = (original, region["original_image_sha256"])
         if page not in pages and checksum(original) != original_evidence[1]:
@@ -222,19 +238,26 @@ def load_dataset(root):
         if page in pages and pages[page] != original_evidence:
             raise ValidationError(f"原图映射冲突：{page}")
         pages[page] = original_evidence
-        crops[key] = crop
-        is_signed = bool(history["signed_text"] and ref["text_status"] == "confirmed" and signed(ref, "review_source"))
+        crops[key], old_crops[key] = crop, old_crop
+        old_signed = bool(history["signed_text"] and old_ref["text_status"] == "confirmed" and signed(old_ref, "review_source"))
+        ref_signed = bool(ref["text_status"] == "confirmed" and signed(ref, "review_source"))
+        precheck = notes.get(key, {}).copy()
+        if dataset_id == "pilot-v2":
+            precheck.update(instruction=region["revision_note"], table=region.get("table"))
         public_records.append({
             "region_id": key, "kind": region["kind"], "page_id": page, "bbox": region["bbox"],
+            "polygons": region.get("polygons"), "revision_action": region.get("revision_action"),
+            "content_tags": region.get("content_tags", []),
             "coordinate_size": region["coordinate_image_size"], "original_size": region["original_image_upright_size"],
-            "reference": ref["reference_text"], "historically_signed": is_signed,
-            "precheck": notes.get(key, {}), "history_scope_note": history["scope_note"],
+            "reference": ref["reference_text"], "historically_signed": ref_signed,
+            "old_reference": old_ref["reference_text"], "old_signed": old_signed,
+            "precheck": precheck, "history_scope_note": history["scope_note"],
             "v5": (history.get("v5") or {}).get("recognized_text"),
             "v6": (history.get("v6") or {}).get("recognized_text"),
         })
     if len(pages) != 5:
         raise ValidationError("原图页数与冻结清单不一致。")
-    return ReviewState(review_dir / "decisions.json", catalog["dataset_id"], regions), public_records, pages, crops
+    return ReviewState(review_dir / "decisions.json", dataset_id, regions), public_records, pages, crops, old_crops
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -275,8 +298,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(200, self.server.store.export())
             except ValidationError as error:
                 self.send_json(409, {"error": str(error)})
-        elif route in {"page", "crop"}:
-            sources = self.server.pages if route == "page" else self.server.crops
+        elif route in {"page", "crop", "old-crop"}:
+            sources = {"page":self.server.pages, "crop":self.server.crops, "old-crop":self.server.old_crops}[route]
             file = sources.get(unquote(key))
             if file is None:
                 self.send_json(404, {"error": "找不到该图像。"})
@@ -318,13 +341,15 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--dataset", choices=("pilot-v1", "pilot-v2"), default="pilot-v1")
     parser.add_argument("--open-browser", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
-    store, regions, pages, crops = load_dataset(root)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.store, server.regions, server.crops = store, regions, crops
+    store, regions, pages, crops, old_crops = load_dataset(root, args.dataset)
+    port = args.port if args.port is not None else (8767 if args.dataset == "pilot-v2" else 8766)
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        server.store, server.regions, server.crops, server.old_crops = store, regions, crops, old_crops
         server.pages = {key: file for key, (file, _) in pages.items()}
         server.token = token_urlsafe(32)
         server.html = Path(__file__).with_suffix(".html").read_bytes()

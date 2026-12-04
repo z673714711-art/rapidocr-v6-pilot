@@ -1,5 +1,6 @@
 param(
-    [int]$Port = 8766,
+    [ValidateSet('pilot-v1','pilot-v2')][string]$Dataset = 'pilot-v1',
+    [int]$Port = 0,
     [string]$Python,
     [switch]$NoBrowser
 )
@@ -17,7 +18,8 @@ if (-not $Python) {
 }
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$arguments = @('-B', '-X', 'utf8', '-m', 'benchmark.review', '--port', $Port)
+$arguments = @('-B', '-X', 'utf8', '-m', 'benchmark.review', '--dataset', $Dataset)
+if ($Port -gt 0) { $arguments += @('--port', $Port) }
 if (-not $NoBrowser) { $arguments += '--open-browser' }
 Push-Location -LiteralPath $root
 try {
